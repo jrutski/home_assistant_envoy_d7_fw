@@ -235,7 +235,12 @@ class EnvoyReader:  # pylint: disable=too-many-instance-attributes
 
             resp = await client.post(ENLIGHTEN_AUTH_JSON_URL, data=payload_login)
             if resp.status_code >= 400:
-                raise Exception("Could not Authenticate via Enlighten auth form")
+                raise Exception(
+                    f"Could not Authenticate via Enlighten auth form "
+                    f"(host: {self.host}, username: {self.enlighten_user}). "
+                    f"If you recently changed your password, please reauthenticate "
+                    f"by updating your credentials in the integration configuration."
+                )
 
             response_data = json.loads(resp.text)
             login_data = {'session_id': response_data['session_id'], 'serial_num': self.enlighten_serial_num, 'username': self.enlighten_user}

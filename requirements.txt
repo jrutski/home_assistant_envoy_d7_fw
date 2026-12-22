@@ -1,0 +1,3 @@
+# Tracked by Dependabot, which cannot read manifest.json. Home Assistant installs from manifest.json.
+envoy-utils==0.0.1
+xmltodict==1.1.1

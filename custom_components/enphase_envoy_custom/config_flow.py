@@ -7,21 +7,20 @@ from typing import Any
 
 from .envoy_reader import EnvoyReader
 import httpx
-import ipaddress
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.components import zeroconf
+from homeassistant.components import network
 from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+from homeassistant.util.network import is_ipv4_address
 
-from .const import DOMAIN, CONF_SERIAL, CONF_USE_ENLIGHTEN
+from .const import DOMAIN, CONF_SERIAL, CONF_USE_ENLIGHTEN, DEFAULT_SCAN_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
-logging.getLogger("envoy_reader.envoy_reader").setLevel(logging.DEBUG)
-logging.getLogger("custom_components.enphase_envoy").setLevel(logging.DEBUG)
 
 ENVOY = "Envoy"
 
@@ -38,27 +37,30 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> EnvoyRead
 #        async_client=get_async_client(hass),
         use_enlighten_owner_token=data.get(CONF_USE_ENLIGHTEN, False),
         enlighten_serial_num=data[CONF_SERIAL],
-        https_flag='s' if data.get(CONF_USE_ENLIGHTEN,False) else ''
+        https_flag='s' if data.get(CONF_USE_ENLIGHTEN,False) else '',
+        fetch_timeout_seconds=60
     )
 
     try:
         await envoy_reader.getData()
     except httpx.HTTPStatusError as err:
+        _LOGGER.warning("Validate input, getdata returned HTTPStatusError: %s",err)
         raise InvalidAuth from err
-    except (RuntimeError, httpx.HTTPError) as err:
+    except (httpx.HTTPError) as err:
+        _LOGGER.warning("Validate input, getdata returned HTTPError: %s",err)
         raise CannotConnect from err
+    except (RuntimeError) as err:
+        _LOGGER.warning("Validate input, getdata returned RuntimeError: %s",err)
+        raise
 
     return envoy_reader
 
-
-def _is_ipv4(address):
-    try:
-        ip = ipaddress.ip_address(address)
-        return isinstance(ip, ipaddress.IPv4Address)
-    except ValueError:
-        _LOGGER.error("%s is an invalid IP address", address)
-        return False
-
+async def ipv4asdefault(hass: HomeAssistant):
+    adapters = await network.async_get_adapters(hass)
+    for adapter in adapters:
+        if adapter["default"]:
+            return adapter["ipv4"] is not None
+    return False
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Enphase Envoy."""
@@ -99,17 +101,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }
 
     async def async_step_zeroconf(
-        self, discovery_info: zeroconf.ZeroconfServiceInfo
+        self, discovery_info: ZeroconfServiceInfo
     ) -> FlowResult:
         """Handle a flow initialized by zeroconf discovery."""
-        self.ip_address = discovery_info.host
-        if not _is_ipv4(self.ip_address):
-            return self.async_abort(reason="ipv6_not_supported")
-
         serial = discovery_info.properties["serialnum"]
         await self.async_set_unique_id(serial)
-        self._abort_if_unique_id_configured()
 
+        ipv4_default = await ipv4asdefault(self.hass)
+
+        if ipv4_default and not is_ipv4_address(discovery_info.host):
+            return self.async_abort(reason="not_ipv4_address")
+                
+        # autodiscovery is updating the ip address of an existing envoy with matching serial to new detected ip adress
+        self.ip_address = discovery_info.host
+        self._abort_if_unique_id_configured({CONF_HOST: self.ip_address})
         for entry in self._async_current_entries(include_ignore=False):
             if (
                 entry.unique_id is None
@@ -164,12 +169,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason="already_configured")
             try:
                 envoy_reader = await validate_input(self.hass, user_input)
-            except CannotConnect:
+            except RuntimeError as rerr:
+                errors["base"] = "invalid_auth"
+            except CannotConnect as cerr:
                 errors["base"] = "cannot_connect"
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
+            except Exception as exc:  # pylint: disable=broad-except
+                _LOGGER.exception("Unexpected exception in validate input %s",exc)
                 errors["base"] = "unknown"
             else:
                 data = user_input.copy()
@@ -203,6 +210,63 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return EnvoyOptionsFlowHandler()
+
+class EnvoyOptionsFlowHandler(config_entries.OptionsFlow):
+    """Envoy config flow options handler."""
+
+    async def async_step_init(self, _user_input=None):
+        """Manage the options."""
+        return await self.async_step_user()
+
+    async def async_step_user(self, user_input=None):
+        """Handle a flow initialized by the user."""
+
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+
+        schema = {
+            vol.Optional(
+                "data_interval",
+                default=self.config_entry.options.get(
+                    "data_interval", DEFAULT_SCAN_INTERVAL
+                ),
+            ): vol.All(vol.Coerce(int), vol.Range(min=5)),
+            vol.Optional(
+                "data_fetch_timeout_seconds",
+                default=self.config_entry.options.get(
+                    "data_fetch_timeout_seconds", 30
+                ),
+            ): vol.All(vol.Coerce(int), vol.Range(min=5)),
+            vol.Optional(
+                "data_fetch_retry_count",
+                default=self.config_entry.options.get(
+                    "data_fetch_retry_count", 1
+                ),
+            ): vol.All(vol.Coerce(int), vol.Range(min=1)),
+            vol.Optional(
+                "data_fetch_holdoff_seconds",
+                default=self.config_entry.options.get(
+                    "data_fetch_holdoff_seconds", 0
+                ),
+            ): vol.All(vol.Coerce(int), vol.Range(min=0)),
+            vol.Optional(
+                "data_collection_timeout_seconds",
+                default=self.config_entry.options.get(
+                    "data_collection_timeout_seconds", 55
+                ),
+            ): vol.All(vol.Coerce(int), vol.Range(min=30)),
+            vol.Optional(
+                "do_not_use_production_json",
+                default=self.config_entry.options.get(
+                    "do_not_use_production_json", False
+                ),
+            ): bool,
+        }
+        return self.async_show_form(step_id="user", data_schema=vol.Schema(schema))
 
 class CannotConnect(HomeAssistantError):
     """Error to indicate we cannot connect."""

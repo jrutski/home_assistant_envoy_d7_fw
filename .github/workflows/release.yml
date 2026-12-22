@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 0.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  release:
+    needs: tests
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      MANIFEST: custom_components/enphase_envoy_custom/manifest.json
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Validate version
+        run: |
+          VERSION="${VERSION#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]]; then
+            echo "$VERSION is not a version" >&2
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "v$VERSION already exists" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Generate release notes
+        run: |
+          PREV=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          # First parent only: a merge from upstream is one line, not its full history.
+          git log --first-parent --format='%s%x09%h%x09%an' ${PREV:+$PREV..}HEAD \
+            | grep -v '^chore: release v' \
+            | awk -F'\t' '{r = 4} $1 ~ /^feat[(!:]/ {r = 0} $1 ~ /^fix[(!:]/ {r = 1} $1 ~ /^security[(!:]/ {r = 2} $1 ~ /^chore[(!:]/ {r = 3} {print r "\t" $0}' \
+            | sort -s -t$'\t' -k1,1n | cut -f2- > commits.tsv
+          {
+            echo "### Changes"
+            echo
+            awk -F'\t' '{print "* [x] " $1 " from " $2 " by " $3}' commits.tsv
+            if [ -n "$PREV" ]; then
+              echo
+              echo "**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/compare/$PREV...v$VERSION"
+            fi
+          } > release_notes.md
+      - name: Set manifest version
+        run: |
+          sed -i "s/\"version\": \".*\"/\"version\": \"$VERSION\"/" "$MANIFEST"
+      - name: Commit release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$MANIFEST"
+          git diff --cached --quiet || git commit -m "chore: release v$VERSION"
+          git tag "v$VERSION"
+          git push origin HEAD:main "v$VERSION"
+      - name: Publish release
+        run: gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes-file release_notes.md
